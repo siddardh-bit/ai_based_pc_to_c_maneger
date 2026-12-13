@@ -1,8 +1,10 @@
 # Backend architecture: residential energy marketplace
 
-**Status:** v0 design proposal; not implemented
+**Status:** Backend simulation MVP implemented; broader architecture remains a design proposal
 **Scope:** jurisdiction-neutral simulation of community energy exchange
-**Baseline evidence:** before these design docs were added, repository inspection found only the project-title README and no backend, API, test suite, or architecture specification.
+**Implementation:** Stateless Python 3.11+ FastAPI/Pydantic service in `backend/`; contract: [Simulation API v1](../api/simulation-v1.md).
+
+This document combines the implemented MVP boundary with the future stateful architecture proposal below. The MVP implements only `GET /health` and `POST /api/v1/simulation/clear`; it has no persistence, identity, scheduler, agent/model calls, events, or settlement ledger. Sections describing those systems remain proposals, not implemented capabilities.
 
 ## 1. Confirmed v0 decisions
 
@@ -18,7 +20,22 @@ The following are product constraints, not implementation suggestions:
 - AI agents may recommend or forecast. A coordinator mediates and records decisions; important changes may require human approval.
 - Real payments, utility integrations, grid commands, and jurisdiction-specific rules are out of scope.
 
-Everything below is a proposed technical design. Policy questions that have not been answered are called out explicitly rather than assigned hidden defaults.
+The MVP also pins the following technical simulation rules: UTC quarter-hour timestamps; integer Wh; virtual currency `SIM` with two minor digits; peer offers ordered by ask then provider/offer ID; buyer ties ordered by buyer ID; highest accepted peer ask as the uniform price; fallback only after peer supply; and a separate platform fee charged on peer energy only. Amounts round half-up to the nearest minor unit. These deterministic tie-breaks are reproducibility rules, not a fairness policy.
+
+Everything below that is not explicitly identified as implemented remains a proposed technical design. Product questions that have not been answered are called out explicitly rather than assigned hidden defaults.
+
+## Implemented MVP boundary
+
+The runnable service accepts a complete, stateless interval request and returns its deterministic result. See the [API contract](../api/simulation-v1.md) for field definitions and examples.
+
+| Implemented | Not implemented |
+|---|---|
+| `/health` and `/api/v1/simulation/clear` HTTP endpoints. | User accounts, authentication, authorization, or home membership. |
+| Strict Pydantic request validation, including UTC 15-minute alignment, integer Wh, nonnegative decimal-string prices, unique buyer/offer IDs, and rejection of unknown fields. | Database, durable interval state, idempotency records, scheduler, outbox, or event stream. |
+| Deterministic peer allocation with partial or whole-offer acceptance, essential-before-flexible demand, uniform peer price, configurable bounded fallback, and separately calculated simulated fee/cost totals. | Agent/model coordination, forecasts, simulated meter readings, persistent settlement ledger, or human approval workflow. |
+| Focused API/domain tests under `backend/tests/`. | Real trading, money movement, utility/grid/device connections, or production security controls. |
+
+The service is stateless and intended for local simulation. Do not expose it to untrusted networks; authentication and production deployment controls are not implemented. Its model endpoint is not called by this MVP.
 
 ## 2. Proposed architecture
 
@@ -68,7 +85,7 @@ flowchart LR
 
 | Record | Purpose and key data |
 |---|---|
-| `User`, `HomeMembership` | Identity reference, home membership, and authorization scope. Identity-provider and exact role names remain open. |
+| `User`, `HomeMembership` | Future identity reference, home membership, and authorization scope. Identity-provider and exact role names remain open. |
 | `Home`, `GenerationAsset` | A participating residence and its simulated generation capability. No storage asset is defined in v0. |
 | `DemandPlan` | Home and interval demand split into `essentialKwh` and `flexibleKwh`; version and submission time. |
 | `GenerationForecast` | Home/asset, interval, forecast quantity, source/provenance, produced time, expiry, and input/version reference. Forecasts are not measurements. |
@@ -81,7 +98,7 @@ flowchart LR
 | `SimulatedSettlement`, `LedgerEntry` | Non-payable accounting projection with separate peer charges/credits, fallback tariff charges, and platform-fee entries. |
 | `AuditEvent`, `OutboxEvent`, `ScheduledJob` | Append-only decision/change record, durable publication work, and retryable interval tasks. |
 
-Use `kWh` per interval for energy quantities, explicit price-per-energy units, UTC instants for interval identity, and decimal strings at API boundaries. A currency and precision policy must be configured before settlement values are meaningful; no currency or jurisdiction is assumed here.
+The future persisted domain may use `kWh` per interval. The implemented simulation API uses integer `Wh`, explicit `price_per_kwh` decimal strings, UTC instants, and virtual currency `SIM` with two minor digits. These are simulation conventions, not a jurisdictional or payable currency policy.
 
 ### Data-contract rules
 
@@ -113,11 +130,11 @@ At a minimum, enforce these invariants:
 - Accepted quantity for an offer cannot exceed the submitted quantity; partial acceptance is a first-class outcome.
 - Essential demand is allocated ahead of flexible demand. Any flexible curtailment and unmet essential demand are explicit result fields.
 - Energy quantities balance across community supply, utility fallback, curtailment, and any unserved demand according to the final v0 accounting rule.
-- The peer clearing price is uniform for accepted community sellers. Its formula is not yet decided.
-- Utility fallback is a distinct source at its configured tariff and is not reported as a community sale. Whether the fallback tariff competes with peer asks in cost-first dispatch is not yet decided.
-- Platform fees are represented separately from seller proceeds and fallback charges. Their payer, basis, and timing are not yet decided.
+- The peer clearing price is uniform for accepted community sellers. **MVP rule:** the highest ask among accepted peer offers; no peer price exists when no peer energy is accepted.
+- Utility fallback is a distinct source at its configured tariff and is not reported as a community sale. **MVP rule:** fallback is applied after peer supply and does not compete with peer asks.
+- Platform fees are represented separately from peer and fallback charges. **MVP rule:** the fee is calculated per kWh on peer energy only and rounded half-up to SIM minor units; it is included in simulated total cost. No seller proceeds or payable balance is created.
 
-Do not silently choose equal-price tie-breaking, allocation fairness between homes, network-loss assumptions, or how essential demand is handled when fallback cannot cover it. These choices affect outcomes and need explicit product decisions.
+The MVP orders equal-priced offers by provider ID then offer ID, and buyer ties by buyer ID, only to ensure repeatable output. This does not establish fairness between homes. Network-loss assumptions and any persisted handling of unmet essential demand remain future policy decisions.
 
 ### Deterministic interface
 
@@ -130,11 +147,11 @@ clear(input: FrozenIntervalSnapshot, algorithmVersion: string)
 
 `FrozenIntervalSnapshot` contains the interval boundaries, valid demand plans, eligible forecasts/offers, and pinned configuration versions. `ClearingResult` contains the input hash, algorithm version, community allocations, offer dispositions, uniform community price (when defined), fallback allocations/tariff, flexible curtailment, unmet essential demand, and reconciliation totals. It should not contain side effects or model-generated free-form actions.
 
-For identical canonical inputs and algorithm version, the function must return identical output. Use deterministic tie-breaking only after the product selects a fairness policy; stable IDs can make an algorithm repeatable but do not by themselves make it fair. Use fixed-scale decimal arithmetic and explicit rounding rules once the currency/precision policy is chosen.
+For identical canonical inputs and algorithm version, the function must return identical output. The MVP uses stable IDs for deterministic tie-breaking, but that ordering is not a fairness policy. Any future fairness rule must be explicitly selected. Use fixed-scale decimal arithmetic and explicit rounding rules for future persisted settlement policies.
 
 ## 5. Proposed API surface
 
-Start with resource-oriented `/api/v1` routes. This is a proposal, not an existing API:
+The only implemented route is `POST /api/v1/simulation/clear` (plus `GET /health`). Other resource-oriented `/api/v1` routes below are proposals, not existing APIs:
 
 | Route | Purpose |
 |---|---|
@@ -151,7 +168,7 @@ Start with resource-oriented `/api/v1` routes. This is a proposal, not an existi
 
 Interval closing/clearing and agent proposal intake should be worker/coordinator-only operations, not public routes. Exact internal transport is an implementation choice.
 
-### Minimal request and response shape
+### Proposed future resource request and response shape
 
 An offer request contains an interval reference, `quantityKwh`, and `askPricePerKwh`; a demand plan contains an interval reference plus `essentialKwh` and `flexibleKwh`; a forecast contains `availableKwh`, `source`, `producedAt`, and `expiresAt`. Decimal quantities/prices are strings to avoid binary floating-point ambiguity. Currency and precision are explicit configuration, not inferred defaults.
 
@@ -243,10 +260,10 @@ Alert on invariant violations and stuck intervals; do not alert solely because a
 
 Keep these unresolved until product decisions and the user's two additional inputs are available:
 
-1. **Peer price and fairness:** uniform price formula; tie-breaking for equal-priced offers; allocation policy among homes at the same demand priority.
-2. **Fallback and essential demand:** whether fallback tariff participates in cost-first comparison with community asks; fallback capacity; outcome when essential demand remains unmet.
+1. **Peer price and fairness:** the MVP uses the highest accepted peer ask and deterministic ID tie-breaking. Confirm whether these simulation rules are acceptable and decide any fairness policy/allocation policy among homes at the same demand priority.
+2. **Fallback and essential demand:** the MVP applies fallback after peer supply up to request `max_wh`; decide future fallback configuration/availability and persisted handling when essential demand remains unmet.
 3. **Physical accounting assumptions:** same-home self-generation/load netting, self-trading rules, and network losses.
-4. **Money simulation:** currency, precision/rounding, platform-fee payer/basis/timing, and treatment of tariff changes. No tax or jurisdiction rules are assumed.
+4. **Money simulation:** the MVP uses non-payable `SIM`, two minor digits, half-up rounding, and a separate platform fee on peer energy only. Decide future fee payer/ledger treatment and tariff-change policy. No tax or jurisdiction rules are assumed.
 5. **Human oversight:** which decisions are “important,” who may approve them, and whether any proposals can ever be auto-applied.
 6. **Forecasts and simulated readings:** freshness/missing-input policy, forecast acceptance limits, and reproducible meter-simulation method.
 7. **Privacy and model routing:** endpoint authentication, service egress/proxy behavior, retention, and which household fields may be sent to a model.
@@ -256,14 +273,14 @@ No real payment, utility, grid, or trading integration belongs in this v0 design
 
 ## 10. Test and acceptance criteria
 
-These are proposed acceptance checks for a future implementation; no executable backend or test suite exists in this repository yet.
+The backend MVP has focused executable tests for its current API/domain rules. The broader checks below remain acceptance criteria for the future stateful system.
 
 ### Domain and clearing
 
 - Two runs with the same canonical frozen input and algorithm version produce byte-for-byte equivalent normalized results.
 - Every generated interval is exactly 15 minutes and interval identity is stable across retries and display timezones.
 - Tests cover full, partial, and zero offer acceptance; cost ordering; essential-before-flexible allocation; and flexible curtailment before essential demand is left unmet.
-- Tests assert that peer sellers share the selected uniform price, while fallback tariff and platform-fee entries remain separate. The formula, fairness rule, and fallback ordering must be selected before expected price values can be asserted.
+- Tests assert that peer sellers share the MVP's highest-accepted-ask price, while fallback tariff and platform-fee entries remain separate. Any future change to price, fairness, or fallback-order policy must update the contract and its expected results.
 - Reconciliation tests verify that accepted community energy never exceeds valid offers and all demand/source quantities balance under the approved loss and fallback rules.
 - Missing, expired, malformed, or conflicting inputs fail visibly; no hidden default or partial success is emitted.
 
@@ -275,6 +292,8 @@ These are proposed acceptance checks for a future implementation; no executable 
 - Failure between computation and commit leaves no partially published result; events are visible only after transaction commit.
 - Event-stream reconnect with a cursor replays committed events and clients can deduplicate them. The stream never exposes raw prompts or private reasoning.
 - API contract tests verify decimal-string precision, interval boundaries, units, documented status codes, and simulated-data labels.
+
+The MVP test suite currently covers `/health`, split and partial offers, whole-offer acceptance, deterministic ID tie-breaking, essential-before-flexible allocation, fallback separation, validation, and half-up rounding. It does not claim to verify persistence, authorization, worker recovery, agent safety, or production deployment.
 
 ### AI, privacy, and operational boundary
 

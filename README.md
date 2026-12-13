@@ -1,6 +1,6 @@
-# ai_based_pc_to_c_maneger
+# Residential energy marketplace simulation
 
-An agent-mediated residential prosumer energy-marketplace simulation. The project is currently at the documentation and design stage.
+An agent-mediated residential prosumer energy-marketplace simulation. The first runnable backend MVP accepts one interval of demand, provider offers, and optional simulated grid fallback, then returns a deterministic allocation.
 
 ## Purpose
 
@@ -26,7 +26,7 @@ All agent/model output is untrusted input. Validate it against a schema, caller 
 
 ## Conceptual architecture
 
-The diagram is a design proposal, not a description of code already present.
+The diagram is the target architecture proposal, not a description of the current deployment. The MVP implements only the stateless API and deterministic clearing slice; persistence, scheduling, agent coordination, and event delivery are future work.
 
 ```mermaid
 flowchart LR
@@ -46,7 +46,15 @@ flowchart LR
 
 In the proposed flow, the API validates commands, the domain layer computes deterministic outcomes from frozen interval inputs, and persistence commits the result before events are published. The model endpoint supplies recommendations or forecasts only; the fallback tariff is configuration for the simulation, not a utility connection.
 
-## Interval workflow
+## Implemented MVP workflow
+
+1. Submit one UTC-aligned 15-minute interval with buyer demand, peer offers, fallback configuration, and a platform fee.
+2. The API validates the complete request and deterministically allocates peer offers in cost order, serving essential demand before flexible demand.
+3. Optional fallback fills residual demand after peer supply, subject to its configured cap. The response reports peer and fallback lines, unmet essential demand, curtailed flexible demand, and simulated costs.
+
+The service is stateless: it does not open or schedule intervals, persist results, generate meter readings, or settle balances.
+
+## Target interval workflow
 
 1. Open a 15-minute interval and accept validated demand plans, generation forecasts, and provider offers.
 2. At the configured cutoff, freeze the inputs and configuration versions.
@@ -54,20 +62,21 @@ In the proposed flow, the API validates commands, the domain layer computes dete
 4. Publish the immutable result and audit event.
 5. Generate simulated readings and non-payable settlement entries from the committed allocations. Do not send payments or commands to external infrastructure.
 
-The clearing-price formula, equal-price fairness/tie-breaking, fallback-vs-community price ordering, and several accounting policies remain open; see the backend design.
+The MVP uses the highest accepted peer ask as the uniform peer clearing price; equal-price ordering is deterministic by IDs but is not a fairness policy. Fallback runs after peer supply and is kept out of the peer price. The platform fee is applied to peer-allocated energy only. Further policy questions are listed in the backend design.
 
 ## Architecture documentation
 
 | Area | Document | Status |
 |---|---|---|
-| System overview and cross-area navigation | [Architecture index](docs/architecture/README.md) | This branch |
-| Backend, domain model, API, persistence, and operations | [Backend architecture](docs/architecture/backend-architecture.md) | This branch |
-| AI coordination and decision boundaries | [AI coordination](docs/architecture/ai-coordination.md) | Dedicated branch |
-| Agent-to-agent communication | [Agent communication](docs/architecture/agent-communication.md) | Dedicated branch |
-| Simulated allocation and settlement | [Simulated settlement](docs/architecture/simulated-settlement.md) | Dedicated branch |
-| User flows and marketplace UI | [Marketplace UI](docs/architecture/marketplace-ui.md) | Dedicated branch |
+| System overview and cross-area navigation | [Architecture index](docs/architecture/README.md) | Integrated design |
+| Backend, domain model, API, persistence, and operations | [Backend architecture](docs/architecture/backend-architecture.md) | MVP + target design |
+| Simulation request/response contract | [Simulation API v1](docs/api/simulation-v1.md) | Implemented |
+| AI coordination and decision boundaries | [AI coordination](docs/architecture/ai-coordination.md) | Design |
+| Agent-to-agent communication | [Agent communication](docs/architecture/agent-communication.md) | Design |
+| Simulated allocation and settlement | [Simulated settlement](docs/architecture/simulated-settlement.md) | Design |
+| User flows and marketplace UI | [Marketplace UI](docs/architecture/marketplace-ui.md) | Design |
 
-The four dedicated-branch documents may not yet be present in this checkout. Their links are expected to resolve after the workstreams are integrated and merged.
+The architecture documents describe planned system areas; the presence of a design document does not imply the corresponding service is implemented.
 
 ## Local model endpoint
 
@@ -77,6 +86,17 @@ Do not hardcode a model ID or assume local-only egress. Keep the base URL, selec
 
 ## Development status
 
-This repository contains design documentation only; there is no application implementation, test suite, dependency manifest, or selected language/framework/database yet. The architecture documents are proposals for review, not evidence that APIs or services exist. No build or test command is available at this stage.
+The backend MVP is implemented with Python 3.11+ and FastAPI under `backend/`. It has no database, authentication, agent/model calls, scheduler, real utility/grid/payment integration, or device control. The API is intended for local simulation and is not production-ready.
 
-The system-level index links the coordinated workstreams and highlights their integration status. Open product and policy decisions should be settled before implementation; do not infer them from the proposed API or data model.
+From the repository root in PowerShell:
+
+```powershell
+python -m venv backend\.venv
+backend\.venv\Scripts\Activate.ps1
+python -m pip install -e "backend[dev]"
+python -m uvicorn app.main:app --app-dir backend --reload
+```
+
+In another terminal, run the focused tests with `python -m pytest backend\tests -q`. The development server binds to loopback by default; keep it local because authentication and production deployment controls are not implemented.
+
+The local model endpoint is not called by this MVP. Open product/policy decisions and future architecture proposals are documented separately; do not infer implemented behavior from target designs.
