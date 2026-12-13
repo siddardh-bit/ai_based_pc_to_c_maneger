@@ -1,6 +1,6 @@
 # Simulated energy settlement
 
-**Status:** Proposed architecture; policy choices listed below are not finalized.
+**Status:** Architecture specification with a runnable pure-Python module; remaining product policies are listed below.
 
 ## 1. Purpose and scope
 
@@ -17,8 +17,10 @@ The settlement component must not connect to payment providers, hold or transfer
 - Utility fallback has a separate configurable tariff and must not set or change the peer clearing price.
 - Metered simulated delivery, rather than the award alone, informs settlement.
 - The platform fee is separate from energy prices.
+- The module contract uses integer Wh, decimal-string `price_per_kwh`, and virtual currency `SIM` with two minor digits.
+- The module's money rounding is versioned as `half-even-v1`; residual minor units are allocated deterministically by stable IDs.
 
-These are the confirmed simulation inputs for this design. They do not decide how to handle losses, late readings, mismatches, fee liability, or currency precision.
+These are the confirmed simulation inputs for this design. The package is intentionally limited to the specified virtual currency and arithmetic contract; it does not decide how the broader product should handle losses, late readings, mismatches, or fee liability.
 
 ### Architecture recommendations
 
@@ -31,7 +33,7 @@ Recommendations are not product policy until accepted by the owning workstreams.
 
 ## 2. Domain records and proposed data contracts
 
-Names below describe concepts, not existing repository types or committed API schemas. IDs should be stable, and source records should be immutable or revisioned.
+The `simulated_settlement/` Python package implements the pure calculation and append-only journal helpers described here. These names are package input/output concepts, not HTTP endpoints or an integrated backend persistence schema. IDs should be stable, and source records should be immutable or revisioned.
 
 ### Market interval
 
@@ -45,14 +47,12 @@ A final award snapshot should include:
 
 | Field | Meaning |
 |---|---|
-| `awardId`, `awardRevision` | Stable identity and revision for clearing output |
-| `marketId`, `intervalId` | Market and delivery interval |
-| `allocationId` | Stable buyer-seller allocation identifier |
-| `buyerId`, `sellerId` | Simulation participant identifiers |
-| `offeredWh`, `awardedWh` | Offered and accepted quantities; partial acceptance is explicit |
-| `peerRate` | Exact fixed-scale or rational peer clearing rate for the interval |
-| `currencyCode`, `minorUnitExponent` | Currency representation used for simulated amounts |
-| `algorithmVersion`, `inputSnapshotId` | Reproduction and audit references |
+| `allocation_id`, `award_revision` | Stable allocation identity and clearing revision |
+| `interval_id` | Delivery interval |
+| `buyer_id`, `seller_id` | Simulation participant identifiers |
+| `offered_wh`, `awarded_wh` | Offered and accepted quantities as integer Wh; partial acceptance is explicit |
+| `price_per_kwh` | Non-negative decimal string; identical across peer allocations in the interval |
+| `algorithm_version`, `input_snapshot_id` | Reproduction and audit references supplied by the backend |
 
 Each award must satisfy `0 <= awardedWh <= offeredWh`. Final delivery may be lower than the award after metered reconciliation.
 
@@ -60,7 +60,7 @@ The award records the price produced by the peer clearing process. Utility fallb
 
 ### Meter observation
 
-A simulated meter observation should identify the participant, interval, observation ID and revision, measurement source, quality/validation status, and whether the reading is final under the selected finalization policy. Energy measurements use integer Wh.
+A `MeterReading` identifies a participant, interval, reading ID and revision, source-attributed `peer_import_wh`, `peer_export_wh`, `utility_import_wh`, and `final`/`disputed` flags. All quantities are integer Wh. Missing, non-final, or disputed readings for award participants hold the interval; malformed values are rejected with a typed validation error.
 
 To settle peer and utility energy separately, the settlement boundary needs source attribution. It should receive peer-attributed buyer import and seller export, utility-fallback import, and total import/export (or equivalent dispatch allocations from which these values can be deterministically derived). Aggregate import/export without provenance cannot establish which source supplied a buyer or which export served a peer allocation.
 
@@ -68,7 +68,7 @@ The exact attribution contract, source of truth, and handling of estimated readi
 
 ### Settlement run and journal
 
-A settlement run is the deterministic result for an interval and a fixed set of award, meter, tariff, fee-policy, and calculation revisions. It contains:
+A settlement result is the deterministic result for an interval and a fixed set of award, meter, tariff, fee-policy, and calculation revisions. It contains:
 
 - a unique settlement ID and revision;
 - the source IDs and revisions consumed;
@@ -77,7 +77,9 @@ A settlement run is the deterministic result for an interval and a fixed set of 
 - the input hash, calculation version, creation time, and initiating process or actor;
 - state transitions, holds, dispute references, and correction lineage.
 
-A posted journal transaction contains immutable lines. Each line identifies the settlement, participant or platform account, account purpose, debit or credit amount in integer minor units, currency, relevant energy quantity, and source references. Financial debits and credits must balance per currency within each transaction. This is a simulation ledger invariant, not a claim of compliance with a particular accounting standard.
+The package's `calculate_settlement` returns a `ready` or `held` result plus candidate lines. Invalid contracts raise `SettlementInputError`. `append_settlement` refuses held results and appends a balanced journal transaction to a new tuple; it does not persist to a database. Each immutable line identifies the settlement, participant or platform account, account purpose, debit or credit amount in integer minor units, currency, related energy quantity, and source IDs. The transaction retains the input hash, source revisions, rates, tariff version, currency, and rounding version. This is a simulation ledger invariant, not a claim of compliance with an accounting standard.
+
+The pure module does not invent posting timestamps or actors; a future persistence layer must record those alongside the append-only transaction.
 
 ## 3. Lifecycle and state machine
 
@@ -96,6 +98,8 @@ The state is a projection over append-only events. State changes must retain the
 | `adjusted` | A linked reversal or adjustment has been posted | `disputed`, `adjusted` |
 
 `expired` and `cancelled` are terminal for unposted quotes or awards under a selected cancellation policy. They do not erase events or journal entries. A posted settlement is never returned to a pre-posting state; a correction creates a new revision and journal activity.
+
+The state machine above is the lifecycle model, not an implemented service workflow. The Python package currently implements deterministic calculation (`ready`/`held`), append-to-new-tuple journal operations, and statement projection; persistence, scheduling, dispute-case management, and API state transitions remain backend work.
 
 Recommended processing sequence:
 
@@ -121,6 +125,8 @@ sum of allocations using a buyer <= that buyer's eligible peer import Wh
 
 If meter observations are totals by participant rather than allocation, the reconciler must consume each participant's capacity only once across all allocations. A deterministic matching/priority method is required; the choice of priority or proportional allocation is open. The algorithm version and ordering inputs must be retained for replay.
 
+The package allows a single allocation to reconcile partially. If a participant-level import/export reading is below the combined award quantities of multiple allocations, it returns `held` rather than choosing an allocation to favor. Allocation-specific delivery evidence or a separately approved allocation policy is needed to resolve that ambiguity.
+
 Under an explicitly selected **no-loss** assumption:
 
 ```text
@@ -139,46 +145,43 @@ Any excess generation, unmet award, buyer shortfall, unmatched offer, or meter m
 
 - Store offer, award, import, export, delivery, fallback, and loss quantities as integer watt-hours (`Wh`). Store variance as signed integer Wh, or as a non-negative magnitude plus an explicit direction.
 - Convert units only at a defined calculation boundary: `1 kWh = 1,000 Wh`. Do not store energy quantities in binary floating point.
-- Store posted money as an integer number of currency minor units, accompanied by a currency code and explicit minor-unit exponent. Do not assume every currency has two decimal places.
-- Do not net or compare amounts from different currencies. Multi-currency support and any exchange-rate policy are out of scope until explicitly chosen.
+- Store posted money as integer minor units. This module supports only virtual currency `SIM` with minor-unit exponent 2 (`100` minor units per `SIM`); it does not support FX or real-money amounts.
+- Prices use the backend contract field `price_per_kwh` as finite, non-negative decimal strings. The utility tariff uses a separate decimal-string `utility_price_per_kwh`.
 
 ### Rate representation
 
-Represent a price or tariff as an exact rational value or a fixed-precision integer with a declared scale. For example, define `rateAtomsPerKWh` as minor units per kWh multiplied by `rateScale`; for `deliveredWh`, the unrounded amount is:
+The module parses rate strings as `Decimal` and never accepts binary floats. Before rounding, the amount in `SIM` minor units is:
 
 ```text
-numerator   = rateAtomsPerKWh * deliveredWh
-denominator = 1,000 * rateScale
-unrounded minor units = numerator / denominator
+unrounded_minor = Decimal(price_per_kwh) * Decimal(delivered_wh) * 100 / 1,000
+rounded_minor   = round_half_even(unrounded_minor)
 ```
 
-Use checked integer arithmetic with sufficient width for the largest supported values. Overflow, an unsupported scale, a missing currency, or incompatible currency metadata must fail reconciliation rather than wrap or truncate.
+The utility tariff uses the same conversion independently on utility fallback Wh. Invalid or excessively long price strings and invalid quantities fail explicitly.
 
-### Candidate deterministic allocation algorithm (not an adopted rounding policy)
+### Implemented deterministic rounding and residual allocation
 
-The following is a candidate for balancing peer amounts; the rounding mode and residual rules remain open:
+The module uses the version constant `half-even-v1`. It computes the interval gross once, rounds it to integer minor units using Decimal `ROUND_HALF_EVEN`, and apportions that gross separately over buyer and seller participant Wh:
 
-1. Sum matched peer Wh for the interval, `Q = sum(matchedWh_i)`.
-2. Compute one interval gross amount from the uniform peer rate and `Q`, rounding the exact rational result once to integer minor units using a selected, versioned rounding mode.
-3. On the buyer side and independently on the seller side, calculate each participant's exact share as `grossMinor * participantMatchedWh / Q`.
-4. Take each share's floor, then distribute the remaining minor units to the largest fractional remainders. Break equal remainders with a stable allocation or participant ID.
-5. Assert that buyer peer debits sum to the interval gross and seller gross credits also sum to that same interval gross.
+1. Sum matched peer Wh for the interval, `Q = sum(matched_wh_i)`.
+2. Compute one gross amount from the uniform `price_per_kwh` and `Q`, rounded to minor units under `half-even-v1`.
+3. For each participant, compute the exact integer quotient and remainder of `gross_minor * participant_matched_wh / Q`.
+4. Give each participant the quotient, then distribute leftover minor units by descending remainder and ascending stable participant ID.
+5. Apply the same apportionment independently on buyer and seller sides and assert both sides total exactly the interval gross.
 
-This makes aggregate buyer and seller peer-energy legs equal even when individual shares have fractional minor units. It is a proposal, not a decision: the rounding mode, whether to round per interval or per allocation, residual tie-break key, treatment of negative adjustments, and fee/tariff rounding all require approval and versioning. Whatever policy is selected must be deterministic and replayable.
-
-Utility fallback is calculated from utility Wh and its own tariff/version using the selected arithmetic policy. Platform fees are calculated as separate amounts using a versioned fee policy. Neither is included in the peer clearing price or peer gross.
+This keeps peer debits equal to gross seller credits despite fractional minor-unit shares. Utility fallback uses the same deterministic apportionment over utility imports, but its own tariff. Fee amounts are passed in as explicit integer-minor-unit assessments because the fee basis and payer remain policy decisions; the module never folds fees into energy prices. Any future rounding change requires a new policy version.
 
 ## 6. Journal and statement examples
 
 The journal is double-entry-style: simulated account debits and credits balance, but do not represent cash movement or prescribe a legal chart of accounts.
 
-Illustrative amounts below use generic `CU` minor units only; they are not a selected currency, tariff, fee, or pricing example:
+Illustrative amounts below use `SIM` minor units. They are examples of separate journal legs, not selected tariffs or fee amounts:
 
 | Event | Debit | Credit |
 |---|---|---|
-| Peer energy gross is 2,400 CU minor | Buyer peer-energy charge: 2,400 | Seller peer-energy proceeds payable: 2,400 |
-| Separately calculated fee is 60 CU minor, if the selected policy charges the buyer | Buyer platform-fee charge: 60 | Platform fee revenue: 60 |
-| Utility fallback is 900 CU minor at its separate tariff | Buyer utility-energy charge: 900 | Simulated utility-provider payable: 900 |
+| Peer energy gross is 2,400 SIM minor | Buyer peer-energy charge: 2,400 | Seller peer-energy proceeds payable: 2,400 |
+| Separately calculated fee is 60 SIM minor, if the selected policy charges the buyer | Buyer platform-fee charge: 60 | Platform fee revenue: 60 |
+| Utility fallback is 900 SIM minor at its separate tariff | Buyer utility-energy charge: 900 | Simulated utility-provider payable: 900 |
 
 The buyer statement would show three distinct lines: peer energy, platform fee, and utility fallback. The seller statement would show gross peer proceeds payable. The platform statement would show the fee line. The utility-provider account would show the utility payable. Fee payer and amount are illustrative and remain undecided.
 
@@ -188,14 +191,15 @@ Seller proceeds and utility-provider amounts are simulated obligations only. A p
 
 ### Idempotency
 
-Use a unique settlement key derived from:
+The caller supplies an idempotency key for posting. The package stores it with a canonical input hash that includes:
 
 ```text
-marketId + intervalId + awardRevision + meterRevisionSet
-+ tariffVersion + feePolicyVersion + calculationVersion + settlementRevision
+settlementId + intervalId + settlementRevision + awardRevision
++ meterReadingIds/revisions + utilityTariffVersion + feePolicyVersions
++ currencyCode + roundingPolicyVersion + calculationInputs
 ```
 
-Persist the normalized-input hash with the key. A retry with the same key and same hash returns the existing result and cannot duplicate journal lines. A request using the same key with a different hash is a conflict and must not overwrite the posted result. Create the settlement header and all journal lines atomically under a uniqueness constraint. Source award and meter ingestion also use stable event IDs so at-least-once delivery does not create duplicates.
+`append_settlement` operates on an immutable journal tuple: a retry with the same key and hash returns the existing tuple and cannot duplicate journal lines; the same key with a different hash raises `IdempotencyConflict`. A separate persistent backend must enforce the same rule with a unique database constraint and atomically write the settlement header and all journal lines. Source award and meter ingestion should also use stable event IDs so at-least-once delivery does not create duplicates.
 
 A new meter reading, policy version, or corrected source is not a retry of the old settlement: it requires a new settlement revision with explicit lineage. A changed tariff or fee configuration does not silently reprice an already posted interval.
 
@@ -219,7 +223,7 @@ A dispute record should include a stable case ID, settlement ID/revision, partic
 | Condition | Recommended behavior |
 |---|---|
 | Missing, late, or non-final meter data | Keep `meter_pending` or move to `held`; create no financial lines |
-| Invalid units, negative non-variance Wh, unknown currency/scale, or arithmetic overflow | Reject or hold reconciliation with a specific reason; never coerce or silently round inputs |
+| Invalid units, negative input Wh, unsupported currency, or arithmetic overflow | Reject or hold reconciliation with a specific reason; never coerce or silently round inputs |
 | Seller/buyer capacities, source attribution, or conservation do not reconcile | Hold and emit a quantified variance; apply no guessed source or price |
 | Stale/missing tariff or fee-policy version | Hold; do not substitute the current configuration retroactively |
 | Duplicate posting with identical idempotency key and input hash | Return the existing settlement result |
@@ -231,7 +235,7 @@ These failure actions are architecture recommendations. Product policy must stil
 
 Keep only the participant and meter references needed to explain and reproduce the simulated result. Prefer opaque participant IDs and references to controlled source records over duplicating raw household usage data in journal descriptions. Apply access controls to meter detail and dispute evidence, define retention with the owning product/security workstreams, and avoid logging unnecessary personal data. This document does not establish a legal retention or privacy policy.
 
-For auditability, retain source IDs/revisions, input hash, market interval, applied peer price, tariff and fee versions, calculation version, rounding-policy version once selected, actor/process, timestamps, journal lineage, and dispute references. A calculation should be reproducible from these versioned inputs.
+For auditability, retain source IDs/revisions, input hash, market interval, applied peer price, tariff and fee versions, calculation version, rounding-policy version, actor/process, timestamps, journal lineage, and dispute references. A calculation should be reproducible from these versioned inputs. The pure package produces source references and hashes; its caller supplies actor and persistence timestamps.
 
 ## 9. Service boundaries
 
@@ -244,9 +248,9 @@ For auditability, retain source IDs/revisions, input hash, market interval, appl
 | Settlement calculator | Deterministic calculation over frozen inputs | Produce matched quantities, amounts, variances, and audit provenance |
 | Simulated ledger/statements | Append-only journal and derived balances | Enforce balancing, idempotency, and correction lineage; never transfer funds |
 
-No corresponding backend interfaces or settlement implementation were found in the repository when this document was prepared. These are proposed contracts, not descriptions of existing code.
+The repository does not yet have integrated backend persistence/API interfaces for this package. These boundaries are proposed contracts, not descriptions of an existing service.
 
-## 10. Acceptance criteria
+## 10. Behavioral acceptance criteria
 
 The design is ready for implementation review when tests can demonstrate that:
 
@@ -255,20 +259,20 @@ The design is ready for implementation review when tests can demonstrate that:
 3. Utility fallback is calculated from its own attributed Wh and tariff version and cannot change peer price or peer energy amounts.
 4. Fee entries are separate from peer and utility energy entries, and the fee payer/basis is provided by an explicit versioned policy.
 5. Meter reconciliation cannot allocate more peer energy than award or eligible buyer/seller meter quantities; the configured loss model conserves energy or emits explicit loss.
-6. All stored energy quantities use integer Wh, all posted amounts use integer minor units with currency metadata, and rate calculations avoid binary floating point.
+6. All stored energy quantities use integer Wh, all posted amounts use integer minor units in `SIM`, and rate calculations avoid binary floating point.
 7. The selected rounding and residual algorithm is deterministic; aggregate peer buyer debits equal aggregate seller gross credits exactly.
 8. Each journal transaction balances by currency, and a failure cannot leave a partial posting.
 9. Repeating an identical settlement request cannot duplicate entries; changed input under an old key conflicts and requires a new revision.
 10. Corrections, credits, and dispute resolutions append linked records and never mutate posted history or imply a real refund.
-11. Missing, stale, invalid, or inconsistent inputs produce explicit held/rejected outcomes rather than silent defaults.
+11. Missing, stale, invalid, or inconsistent inputs produce explicit held/rejected outcomes or visible unpriced variances rather than silent defaults or bills.
 12. Audit references are sufficient to reproduce a settlement while minimizing unnecessary personal meter data.
 
 ## 11. Open policy questions
 
 These must remain explicit until the product and relevant workstreams decide them:
 
-- Currency/currencies, minor-unit exponent, supported range, and maximum rate precision.
-- Rounding mode, point of rounding, fee/tariff rounding, and residual tie-break policy.
+- Whether a future product release needs any currency beyond the module's virtual `SIM` with two minor digits; no FX or real-money conversion is supported.
+- Whether the adopted module calculation policy (`half-even-v1` plus largest remainder with stable-ID tie-breaks) should change; any change requires a new version and migration/replay decision.
 - Platform-fee payer or payers, calculation basis, timing, and any tax treatment.
 - Meter finalization rules, late/missing readings, provisional data, and dispute window.
 - Whether grid losses are modeled, how they are measured, and who bears their energy and financial effect.
@@ -278,3 +282,5 @@ These must remain explicit until the product and relevant workstreams decide the
 - Whether to display simulated payout status, without implying that money was transferred.
 - Reversal-and-repost versus delta adjustment as the correction convention.
 - Retention and access policy for meter evidence and dispute records.
+
+The executable implementation and its invocation instructions are in [the simulated-settlement module](../../simulated_settlement/README.md). The repository still has no integrated backend persistence/API implementation; this package is a pure in-memory component.
